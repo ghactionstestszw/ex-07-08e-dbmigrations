@@ -3,5 +3,5 @@
 set -euo pipefail
 for f in $(ls migrations/[0-9]*.sql | grep -v '_rollback\.sql$' | sort); do
   echo "Applying: $f"
-  psql -1 -q -f "$f"
+  psql -v ON_ERROR_STOP=1 -1 -q -f "$f"
 done
