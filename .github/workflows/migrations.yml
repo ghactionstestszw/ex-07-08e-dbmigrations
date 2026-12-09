@@ -1,0 +1,127 @@
+name: Database Migration Pipeline
+
+on:
+  push:
+    branches: [main]
+    paths: ['migrations/**', 'scripts/**', '.github/workflows/migrations.yml']
+  workflow_dispatch:
+    inputs:
+      fail_production:
+        description: Simulate a failing production migration
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PGHOST: localhost
+  PGUSER: postgres
+  PGPASSWORD: test
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s --health-timeout=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Apply migrations
+        run: bash scripts/migrate.sh
+
+      - name: Check schema
+        run: |
+          COUNT=$(psql -tAc "SELECT count(*) FROM information_schema.tables WHERE table_name IN ('users','orders')")
+          [ "$COUNT" = "2" ] || { echo "::error::Expected 2 tables, got $COUNT"; exit 1; }
+
+      - name: Rehearse rollbacks
+        run: |
+          for f in $(ls migrations/*_rollback.sql | sort -r); do
+            echo "Rolling back: $f"
+            psql -v ON_ERROR_STOP=1 -1 -q -f "$f"
+          done
+          EXISTS=$(psql -tAc "SELECT to_regclass('public.orders') IS NOT NULL")
+          [ "$EXISTS" = "f" ] || { echo "::error::orders still exists after rollback"; exit 1; }
+
+  migrate-staging:
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: staging
+    services:
+      postgres:                               # stand-in for the staging database
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: --health-cmd="pg_isready -U postgres" --health-interval=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash scripts/migrate.sh
+
+  migrate-production:
+    needs: migrate-staging
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: db-production
+      cancel-in-progress: false
+    services:
+      postgres:                               # stand-in for the production database
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: --health-cmd="pg_isready -U postgres" --health-interval=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Backup
+        run: pg_dump --format=custom --file=backup.dump postgres
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: db-backup
+          path: backup.dump
+          retention-days: 7
+
+      - run: bash scripts/migrate.sh
+
+      - name: Simulated failure
+        if: inputs.fail_production
+        run: psql -v ON_ERROR_STOP=1 -c "SELECT 1/0"
+
+  rollback:
+    needs: migrate-production
+    if: failure() && needs.migrate-production.result == 'failure'
+    runs-on: ubuntu-latest
+    environment: production-rollback
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: --health-cmd="pg_isready -U postgres" --health-interval=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Recreate the failed state
+        run: bash scripts/migrate.sh
+
+      - name: Rollback latest migration
+        run: |
+          LATEST=$(ls migrations/[0-9]*.sql | grep -v '_rollback\.sql$' | sort | tail -1)
+          ROLLBACK="${LATEST%.sql}_rollback.sql"
+          [ -f "$ROLLBACK" ] || { echo "::error::No rollback file for $LATEST"; exit 1; }
+          echo "Applying $ROLLBACK"
+          psql -v ON_ERROR_STOP=1 -1 -f "$ROLLBACK"
+          EXISTS=$(psql -tAc "SELECT to_regclass('public.orders') IS NOT NULL")
+          [ "$EXISTS" = "f" ] || { echo "::error::orders still exists after rollback"; exit 1; }
